@@ -24,9 +24,7 @@ except ImportError:
 
 log = logging.getLogger("max_polling")
 
-# =====================================================================
-# 1. НАСТРОЙКИ: разбор .env, проверка обязательных переменных, маскировка секретов
-# =====================================================================
+# ---------- настройки: разбор .env, проверка обязательных переменных, маскировка секретов ----------
 SCRIPT_DIR = Path(__file__).resolve().parent.parent
 
 ENV_PATH = SCRIPT_DIR / ".env"
@@ -119,7 +117,6 @@ class Config:
     log_keep_runs: int = 10
     bot_name: str = ""             # имя бота для ссылок https://max.ru/<имя>?start=...
     invite_ttl_hours: int = 72     # срок действия персональной ссылки
-    button_ttl_hours: int = 24     # срок действия кнопок рассылки
 
 
 def _int(env: Mapping[str, str], name: str, default: int, lo: int, hi: int) -> int:
@@ -174,7 +171,6 @@ def build_config(env: Mapping[str, str]) -> Config:
         log_keep_runs=_int(env, "LOG_KEEP_RUNS", 10, 1, 1000),
         bot_name=(env.get("MAX_BOT_NAME") or "").strip().lstrip("@"),
         invite_ttl_hours=_int(env, "INVITE_TTL_HOURS", 72, 1, 720),
-        button_ttl_hours=_int(env, "BUTTON_TTL_HOURS", 24, 1, 720),
     )
 
 
@@ -283,9 +279,7 @@ def configure_logging(level: str = "INFO", log_dir: Optional[Path] = None, keep_
     return log_path
 
 
-# =====================================================================
-# 2. КОНСТАНТЫ И ТЕКСТЫ
-# =====================================================================
+# ---------- константы и тексты ----------
 POLL_TYPES = ["message_created", "bot_started"]
 
 API = "https://platform-api2.max.ru"
@@ -298,6 +292,7 @@ AI_TIMEOUT = 60           # таймаут запроса к нейросети,
 
 AI_RETRY_PAUSES = (2.0, 3.0, 5.0, 8.0)   # паузы перед повтором: 429, 5xx, сеть, таймаут
 
+ORG_LABELS = {1: "Озон", 2: "WB", 3: "Озон и WB"}   # маска организаций получателя
 MSG_LIMIT = 4000          # лимит длины одного сообщения MAX
 
 BACKOFF_MAX = 60.0        # потолок паузы при ошибках опроса, секунды
@@ -315,7 +310,6 @@ MSG = {
     "no_file": "Не удалось получить файл, пришлите ещё раз",
     "already_done": "Данное изображение уже обработано",
     "ai_error": "Не удалось распознать изображение, пришлите ещё раз",
-    "setup_required": "Настройка не завершена, изображения пока не обрабатываются.",
     "no_recipients": "Нет активных получателей.",
     "cancelled": "Отменено.",
     "not_started": "не доставлено (не запустил бота)",
@@ -352,9 +346,7 @@ def parse_date(s: str) -> Optional[tuple[float, float]]:
     return None
 
 
-# =====================================================================
-# 4. РАЗБИВКА ТЕКСТА И ОТПРАВКА СООБЩЕНИЙ MAX
-# =====================================================================
+# ---------- разбивка текста и отправка сообщений MAX ----------
 def split_text(text: str, limit: int = MSG_LIMIT) -> list[str]:
     """Режет текст на части не длиннее limit по границам абзацев.
 

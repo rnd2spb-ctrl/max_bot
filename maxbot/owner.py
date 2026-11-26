@@ -9,10 +9,10 @@ from typing import Optional
 import httpx
 from . import base
 from .ai import AIError, ai_error_text, recognize
-from .base import DEFAULT_PROMPT, MSG, compose_text, fmt_ts, log, redact, split_title_body
+from .base import MSG, ORG_LABELS, compose_text, fmt_ts, log, redact, split_title_body
 from .max_api import ImageError, download_image
 from .people import (
-    active_recipients, delivery_summary, dispatch_archive, find_recipient,
+    delivery_summary, dispatch_archive, find_recipient,
     invite_view, parse_names, parse_names_with_org, send_links,
 )
 from .storage import (
@@ -33,7 +33,6 @@ HELP = """/recipients — список получателей
 /resume [имя или ID] — снова слать получателю
 /archive [N] — последние N записей (по умолчанию 10)
 /archive find [слово или дата] — поиск в архиве
-/resend [номер] [получатель или все] [текст|картинка] — продолжить рассылку; несколько получателей — каждое с новой строки; формат обязателен, если ещё не выбран
 /prompt — показать промпт
 /prompt set [текст] — заменить промпт
 /prompt reset — вернуть стандартный промпт
@@ -54,7 +53,7 @@ async def handle_owner_command(client: httpx.AsyncClient, owner_id: int, text: s
         await reply(HELP)
     elif cmd == "/recipients":
         rows = q("SELECT user_id, name, active, org FROM recipients ORDER BY name")
-        labels = {1: "Озон", 2: "WB", 3: "Озон и WB"}
+        labels = ORG_LABELS
         await reply("\n".join(
             f"{n} — {u} — {'активен' if a else 'отключён'} — {labels.get(o, o)}"
             for u, n, a, o in rows
@@ -163,93 +162,6 @@ async def handle_owner_command(client: httpx.AsyncClient, owner_id: int, text: s
         else:
             rows = rows[: int(arg) if arg.isdigit() else 10]
         await reply("\n".join(f"{r[0]}. {fmt_ts(r[1])} — {r[2]} [{r[4]}]" for r in rows) or "Записей нет.")
-    elif cmd == "/resend":
-        m = re.fullmatch(r"(\d+)\s+(.+?)(?:\s+(текст|картинка))?", arg, flags=re.IGNORECASE | re.DOTALL)
-        rows = q(
-            "SELECT id, ts, title, text, status, org FROM archive WHERE id = ?",
-            (int(m.group(1)),),
-        ) if m else []
-        row = rows[0] if rows else None
-        if not m or not row or row[4] != "успех":
-            await reply(
-                "Формат: /resend [номер] [получатель или все] [текст|картинка]. "
-                "Запись должна существовать и быть успешной."
-            )
-            return
-
-        recipient_arg = m.group(2).strip()
-        requested_kind = (
-            {"текст": "text", "картинка": "image"}.get((m.group(3) or "").lower())
-        )
-        dispatch_rows = q(
-            "SELECT kind FROM archive_dispatch WHERE archive_id = ?",
-            (row[0],),
-        )
-        stored_kind = dispatch_rows[0][0] if dispatch_rows else None
-        if stored_kind in ("text", "image"):
-            if requested_kind is not None and requested_kind != stored_kind:
-                chosen = "текст" if stored_kind == "text" else "картинка"
-                await reply(f"Формат уже выбран: {chosen}. Для этого материала другой формат выбрать нельзя.")
-                return
-            selected_kind = stored_kind
-        else:
-            if requested_kind is None:
-                await reply(
-                    f"Для этой записи формат ещё не выбран. Укажите: "
-                    f"/resend {row[0]} все текст или /resend {row[0]} все картинка."
-                )
-                return
-            selected_kind = requested_kind
-
-        not_found = []
-        paused = []
-        if recipient_arg.lower() == "все":
-            targets = recipients_for_org(int(row[5]))
-        else:
-            targets = []
-            seen_ids = set()
-            for requested_name in parse_names(recipient_arg):
-                rec = find_recipient(requested_name)
-                if not rec:
-                    not_found.append(requested_name)
-                    continue
-                if rec[0] in seen_ids:
-                    continue
-                seen_ids.add(rec[0])
-                if not q("SELECT 1 FROM recipients WHERE user_id = ? AND active = 1", (rec[0],)):
-                    paused.append(rec[1])
-                    continue
-                targets.append(rec)
-
-        if not targets:
-            messages = []
-            if paused:
-                messages.append("На паузе (не включены в отправку): " + ", ".join(paused) + ".")
-            if not_found:
-                messages.append("Не найдены: " + ", ".join(not_found) + ".")
-            if not messages:
-                messages.append("Нет активных получателей для организации этой записи.")
-            await reply("\n".join(messages))
-            return
-        set_setting("pending", json.dumps({
-            "type": "resend",
-            "archive_id": row[0],
-            "kind": selected_kind,
-            "targets": [list(t) for t in targets],
-        }))
-        kind_label = "текст" if selected_kind == "text" else "картинка"
-        confirmation = (
-            f"Отправить повторно №{row[0]} «{row[2]}» ({kind_label}) → "
-            f"{', '.join(t[1] for t in targets)}? Ответьте «да»."
-        )
-        notes = []
-        if paused:
-            notes.append("На паузе (не включены): " + ", ".join(paused) + ".")
-        if not_found:
-            notes.append("Не найдены: " + ", ".join(not_found) + ".")
-        if notes:
-            confirmation += "\n" + "\n".join(notes)
-        await reply(confirmation)
     elif cmd in ("/pause", "/resume"):
         rec = find_recipient(arg)
         if not rec:
@@ -296,10 +208,6 @@ async def execute_pending(client: httpx.AsyncClient, owner_id: int, p: dict) -> 
         removed = []
         for user_id, name in targets:
             deleted = db("DELETE FROM recipients WHERE user_id = ?", (user_id,)).rowcount
-            db(
-                "DELETE FROM dispatch_recipients WHERE recipient_id = ? AND status != 'ok'",
-                (user_id,),
-            )
             if deleted:
                 removed.append(name)
 
@@ -314,25 +222,8 @@ async def execute_pending(client: httpx.AsyncClient, owner_id: int, p: dict) -> 
     elif p["type"] == "set_prompt":
         set_setting("prompt", p["text"])
         await send_text(client, owner_id, "Промпт заменён.")
-    elif p["type"] == "resend":
-        rows = q(
-            "SELECT buttons_expires_ts FROM archive WHERE id = ?",
-            (p["archive_id"],)
-        )
-        if not rows:
-            await send_text(client, owner_id, "Запись уже удалена из архива.")
-            return
-        expires_ts = rows[0][0]
-        recs = [(t[0], t[1]) for t in p["targets"]]
-        result = await dispatch_archive(
-            client, p["archive_id"], p["kind"], recs, expires_ts,
-            allow_expired=True, extend_recipients=True,
-        )
-        await send_text(client, owner_id, dispatch_result_text(result, "Повторная отправка"))
-
-
-def dispatch_result_text(result: dict, prefix: str = "Рассылка") -> str:
-    """Понятный итог для callback и /resend."""
+def dispatch_result_text(result: dict) -> str:
+    """Понятный итог рассылки для владельца."""
     state = result.get("state")
     kind = result.get("kind")
     kind_text = "текст" if kind == "text" else "картинка" if kind == "image" else "материал"
@@ -341,107 +232,23 @@ def dispatch_result_text(result: dict, prefix: str = "Рассылка") -> str:
     if state == "wrong_kind":
         chosen = "текст" if kind == "text" else "картинка"
         return f"Формат уже выбран: {chosen}. Для этого материала другой формат выбрать нельзя."
-    if state == "legacy_unknown":
-        return ("Эта запись была разослана старой версией бота, которая не сохраняла выбранный формат. "
-                "Чтобы не допустить повторную или смешанную рассылку, автоматический повтор для неё заблокирован.")
-    if state == "expired":
-        return "Срок действия кнопок истёк. Для повторной отправки используйте /resend."
-    if state == "already_delivered":
-        names = result.get("already_received", [])
-        if len(names) == 1:
-            return (
-                f"Материал уже доставлен получателю «{names[0]}». "
-                "Повторная отправка не выполнялась, чтобы не создавать дубликат."
-            )
-        if names:
-            return (
-                "Материал уже доставлен выбранным получателям: "
-                + ", ".join(names)
-                + ". Повторная отправка не выполнялась, чтобы не создавать дубликаты."
-            )
-        return "Все выбранные получатели уже получили этот материал; повторная отправка не выполнялась, чтобы не создавать дубликаты."
-    if state == "completed":
-        if "total" in result and int(result["total"]) == 0:
-            return ("Все получатели этого материала сейчас на паузе: рассылка не выполнена. "
-                    "После /resume доставьте его командой /resend <номер> <имя>.")
-        return "Все выбранные получатели уже получили этот материал."
-    if state == "no_recipients":
-        return MSG["no_recipients"]
-    if state == "no_active_recipients":
-        return ("Среди недоставленных адресатов нет активных получателей, подходящих для этой организации. "
-                "После включения получателя повторите /resend.")
-    if state == "no_pending_targets":
-        return "Для выбранного получателя нет недоставленного материала."
     if state == "missing":
-        return "Материал уже удалён из архива."
-    if state == "lease_lost":
-        return "Не удалось продолжить рассылку: истекла блокировка. Повторите нажатие."
+        return "Запись архива не найдена (возможно, уже удалена по сроку хранения)."
+    if state == "no_result":
+        return "Для этой записи рассылка недоступна: распознавание завершилось ошибкой."
+    if state == "no_recipients":
+        if int(result.get("paused", 0)):
+            return ("Все получатели этой организации на паузе. "
+                    "Включите нужных командой /resume и нажмите кнопку ещё раз.")
+        return MSG["no_recipients"]
     if state == "upload_failed":
-        return ("Не удалось загрузить изображение в MAX. В этой попытке отправка получателям не запускалась; "
-                "ранее подтверждённые доставки сохранены. Повторите ту же кнопку или используйте /resend.")
-    ok = int(result.get("ok", 0))
-    total = int(result.get("total", 0))
-    failed = result.get("failed", [])
-    suffix = delivery_summary(ok, total, failed, paused=int(result.get("paused", 0)))
-    return f"{prefix} ({kind_text}). {suffix}"
-
-
-# =====================================================================
-# 9. ПЕРВОНАЧАЛЬНАЯ НАСТРОЙКА (мастер)
-# =====================================================================
-def wizard_question(step: str) -> str:
-    if step == "prompt":
-        return ("Шаг 1 из 3: промпт для нейросети. Ответьте «да», чтобы принять стандартный "
-                "(посмотреть: /prompt), или пришлите свой текст.")
-    if step == "recipients":
-        return ("Шаг 2 из 3: получатели. Присылайте имена (по одному или списком, каждое с новой строки). "
-                "После имени можно указать код организации: 1 — Озон, 2 — WB, 3 — обе (по умолчанию). "
-                "Для каждого создам персональную ссылку. Перешлите её получателю: он откроет ссылку, "
-                "нажмёт Start и подтвердит своё имя. Когда закончите, напишите «готово».")
-    return "Шаг 3 из 3: проверьте настройку. Ответьте «да» для завершения."
-
-
-async def setup_wizard(client: httpx.AsyncClient, uid: int, text: str) -> None:
-    step = get_setting("setup_step") or "start"
-
-    async def say(s: str) -> None:
-        await send_text(client, uid, s)
-
-    if step == "start":
-        del_setting("prompt_draft")                 # старый черновик из прошлой настройки не должен попасть в промпт
-        set_setting("setup_step", "prompt")
-        await say("Первоначальная настройка. " + wizard_question("prompt"))
-    elif step == "prompt":
-        if text.lower() == "да":
-            set_setting("prompt", get_setting("prompt_draft") or DEFAULT_PROMPT)
-            del_setting("prompt_draft")
-            set_setting("setup_step", "recipients")
-            await say(wizard_question("recipients"))
-        else:
-            set_setting("prompt_draft", text)
-            await say(f"Новый промпт:\n{text}\n\nОтветьте «да», чтобы принять, или пришлите другой текст.")
-    elif step == "recipients":
-        if text.lower() == "готово":
-            set_setting("setup_step", "confirm")
-            recipient_rows = q("SELECT user_id, name, org FROM recipients WHERE active = 1 ORDER BY name")
-            org_labels = {1: "Озон", 2: "WB", 3: "Озон и WB"}
-            recs = "\n".join(
-                f"{n} — {u} — {org_labels.get(o, o)}" for u, n, o in recipient_rows
-            ) or "нет"
-            await say(f"Промпт:\n{get_prompt()[:300]}\n\nПолучатели:\n{recs}\n\n" + wizard_question("confirm"))
-            return
-        names = parse_names_with_org(text)
-        if not names:
-            await say("Пришлите имя получателя или напишите «готово».")
-        else:
-            await send_links(client, uid, names)
-            await say("Пришлите следующее имя или напишите «готово».")
-    else:  # confirm
-        if text.lower() == "да":
-            set_setting("setup_done", "1")
-            await say("Настройка завершена. Пришлите изображение. /help — список команд.")
-        else:
-            await say(wizard_question("confirm"))
+        return ("Не удалось загрузить изображение в MAX. Получателям ничего не отправлено. "
+                "Нажмите ту же кнопку ещё раз.")
+    suffix = delivery_summary(int(result.get("ok", 0)), int(result.get("total", 0)),
+                              result.get("failed", []), paused=int(result.get("paused", 0)))
+    if state == "completed":
+        return f"Все получатели уже получили этот материал. {suffix}"
+    return f"Рассылка ({kind_text}). {suffix}"
 
 
 def parse_org_directive(text: str) -> tuple[int, bool]:
@@ -494,15 +301,10 @@ async def process_images(client: httpx.AsyncClient, uid: int, m: dict) -> None:
             continue
         # заголовок записи архива — первая непустая строка ответа, тело — всё остальное
         title, body = split_title_body(result)
-        buttons_expires_ts = time.time() + base.CFG.button_ttl_hours * 3600
-        aid = archive_add(
-            received_at, title, body, str(path), "успех",
-            buttons_expires_ts=buttons_expires_ts,
-            org=target_org,
-        )
+        aid = archive_add(received_at, title, body, str(path), "успех", org=target_org)
         image_store(digest, received_at, aid)
         log.info("распознано: запись архива №%d, заголовок «%s», тело %d знаков", aid, title[:60], len(body))
-        org_label = {1: "Озон", 2: "WB", 3: "Озон и WB"}[target_org]
+        org_label = ORG_LABELS[target_org]
         if not recipients_for_org(target_org):
             await send_text(client, uid, f"Нет активных получателей для организации «{org_label}».")
             continue
@@ -522,42 +324,33 @@ _user_locks: dict[int, asyncio.Lock] = {}
 
 
 async def handle_owner(client: httpx.AsyncClient, uid: int, m: dict) -> None:
-    """Порядок: подтверждение «да» -> команды «/» -> настройка -> изображения -> «Нужно прислать изображение»."""
+    """Порядок: подтверждение «да» -> команды «/» -> изображения -> «Нужно прислать изображение»."""
     text = m["text"]
     lock = _user_locks.setdefault(uid, asyncio.Lock())
     async with lock:                                 # тексты и настройка идут строго по очереди
         pending = get_setting("pending")
-        if pending:                                  # 1. подтверждение ожидающего действия
+        if pending:                                  # подтверждение ожидающего действия
             del_setting("pending")
             if text.lower() == "да":
                 await execute_pending(client, uid, json.loads(pending))
                 return
             await send_text(client, uid, MSG["cancelled"])   # любой другой ответ отменяет действие
-        if text.startswith("/"):                     # 2. команды (даже если приложена картинка)
+        if text.startswith("/"):                     # команды (даже если приложена картинка)
             await handle_owner_command(client, uid, text)
             return
-        if get_setting("setup_done") != "1":         # 3. первоначальная настройка
-            if text and not m["images"]:
-                await setup_wizard(client, uid, text)
-            else:
-                await send_text(client, uid, MSG["setup_required"])
-                step = get_setting("setup_step") or "start"
-                if step == "start":
-                    await setup_wizard(client, uid, "")
-                else:
-                    await send_text(client, uid, wizard_question(step))
-            return
-        if not m["images"]:                          # 5. текст без «/» и без картинки
+        if not m["images"]:                          # текст без «/» и без картинки
             await send_text(client, uid, MSG["need_image"])
             return
-    await process_images(client, uid, m)             # 4. изображения (вне замка: ИИ долго, команды не ждут)
+    await process_images(client, uid, m)             # изображения (вне замка: ИИ долго, команды не ждут)
 
 
-# =====================================================================
-# 15. НАЖАТИЕ INLINE-КНОПКИ («Текст» / «Картинка» после распознавания)
-# =====================================================================
+# ---------- нажатие inline-кнопки («Текст» / «Картинка» после распознавания) ----------
 async def handle_callback(client: httpx.AsyncClient, update: dict) -> None:
-    """Обрабатывает выбор формата; формат закрепляется за записью навсегда."""
+    """Обрабатывает выбор формата; формат закрепляется за записью навсегда.
+
+    Пока есть недоставленные получатели, остаётся кнопка выбранного формата:
+    повторное нажатие досылает только им.
+    """
     cb = update.get("callback") if isinstance(update.get("callback"), dict) else update
     callback_id = cb.get("callback_id") or update.get("callback_id")
     payload = cb.get("payload") if cb.get("payload") is not None else update.get("payload")
@@ -588,61 +381,19 @@ async def handle_callback(client: httpx.AsyncClient, update: dict) -> None:
         return
 
     kind, aid = m.group(1), int(m.group(2))
-    rows = q(
-        "SELECT ts, title, text, image_path, buttons_expires_ts, status, org "
-        "FROM archive WHERE id = ?",
-        (aid,)
-    )
-    if not rows:
-        await ans("Запись архива не найдена (возможно, уже удалена по сроку хранения).")
-        return
-    ts, title, body, image_path, expires_ts, archive_status, org = rows[0]
-    if archive_status != "успех":
-        await ans("Для этой записи рассылка недоступна: распознавание завершилось ошибкой.")
-        return
-    if expires_ts is None:
-        expires_ts = ts + base.CFG.button_ttl_hours * 3600
-    if expires_ts <= time.time():
-        await ans("Срок действия кнопок истёк. Для повторной отправки используйте /resend.")
-        return
-
-    recs = recipients_for_org(int(org))
-    result = await dispatch_archive(client, aid, kind, recs, expires_ts)
-    log.info("рассылка записи №%d: выбранный формат=%s, состояние=%s, доставлено=%s/%s",
-             aid, result.get("kind", kind), result.get("state"),
-             result.get("ok", 0), result.get("total", 0))
-    result_state = result.get("state")
-    selected_kind = result.get("kind")
-    if result_state in ("partial", "upload_failed", "wrong_kind", "lease_lost"):
-        if expires_ts <= time.time():
-            await ans(
-                "Рассылка осталась незавершённой, но срок действия кнопок истёк. "
-                "Продолжить её можно командой /resend.",
-                remove_attachments=True,
-            )
-            return
-        # Пока есть недоставленные получатели и кнопки ещё действуют,
-        # оставляем только кнопку выбранного формата.
-        button = None
-        if selected_kind in ("text", "image"):
-            button_text = "Текст" if selected_kind == "text" else "Картинка"
-            button = [[{
-                "type": "callback",
-                "text": button_text,
-                "payload": f"deliver:{selected_kind}:{aid}",
-            }]]
-        attachments = (
-            [{"type": "inline_keyboard", "payload": {"buttons": button}}]
-            if button else None
-        )
-        await ans(
-            dispatch_result_text(result),
-            attachments=attachments,
-            remove_attachments=False,
-        )
-    elif result_state in ("busy", "no_recipients"):
-        # Не пересоздаём клавиатуру: другая задача может ещё выполнять рассылку.
+    result = await dispatch_archive(client, aid, kind)
+    state = result.get("state")
+    log.info("рассылка записи №%d: формат=%s, состояние=%s, доставлено=%s/%s",
+             aid, result.get("kind", kind), state, result.get("ok", 0), result.get("total", 0))
+    if (state == "done" and result.get("failed")) or state in ("upload_failed", "busy"):
+        # Остались недоставленные: оставляем кнопку выбранного формата для повтора.
+        shown = result.get("kind", kind)
+        buttons = [[{"type": "callback", "text": "Текст" if shown == "text" else "Картинка",
+                     "payload": f"deliver:{shown}:{aid}"}]]
+        await ans(dispatch_result_text(result),
+                  attachments=[{"type": "inline_keyboard", "payload": {"buttons": buttons}}],
+                  remove_attachments=False)
+    elif state == "wrong_kind":
         await ans(dispatch_result_text(result), remove_attachments=False)
     else:
-        # Полная доставка, истёкшая кнопка или несуществующая запись: убираем клавиатуру.
         await ans(dispatch_result_text(result), remove_attachments=True)
